@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+venv/
+.venv/
+*.mp4
+*.mkv
+*.webm
+*.m4a
+*.part
+*.log
+*cookies*
+.env
+output/
+downloads/
+temp/
+tmp/

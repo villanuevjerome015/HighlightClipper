@@ -720,6 +720,64 @@ def title_bottom_y(framing: str, size: tuple[int, int] | None) -> int:
     return max(330, top - 40)           # keep clear of the "Part X of Y" tag at the very top
 
 
+# --------------------------------------------------------------------------- video encoder
+# "auto": use the graphics card's H.264 encoder when it works (AMD AMF, NVIDIA NVENC, Intel QSV),
+# else the CPU (libx264). "cpu": always the CPU. A GPU encode that fails is redone on the CPU.
+VIDEO_ENCODER = "auto"
+_GPU_ENCODERS = {
+    "h264_amf": ["-c:v", "h264_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", "20", "-qp_p", "22"],
+    "h264_nvenc": ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "21", "-b:v", "0"],
+    "h264_qsv": ["-c:v", "h264_qsv", "-global_quality", "21", "-preset", "medium"],
+}
+CPU_ENCODER = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
+_gpu_found: str | None | bool = False      # False = not checked yet, None = no working GPU encoder
+
+
+def gpu_encoder() -> str | None:
+    """The first GPU encoder that can really encode on this PC (checked once with a tiny test)."""
+    global _gpu_found
+    if _gpu_found is not False:
+        return _gpu_found
+    _gpu_found = None
+    if not FFMPEG:
+        return None
+    listed = _run([FFMPEG, "-hide_banner", "-encoders"]).stdout or ""
+    for name, args in _GPU_ENCODERS.items():
+        if name not in listed:
+            continue
+        try:
+            test = _run([FFMPEG, "-hide_banner", "-v", "error", "-f", "lavfi", "-i",
+                         "color=c=black:s=1080x1920:r=30:d=0.5", *args, "-pix_fmt", "yuv420p",
+                         "-f", "null", "-"], timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if test.returncode == 0:
+            _gpu_found = name
+            break
+    return _gpu_found
+
+
+def video_encoder_args() -> list[str]:
+    if VIDEO_ENCODER != "cpu":
+        g = gpu_encoder()
+        if g:
+            return _GPU_ENCODERS[g]
+    return CPU_ENCODER
+
+
+def _encode_with_fallback(build, run):
+    """run(build(encoder_args)); if a GPU encode fails, stop using the GPU and redo it on the CPU."""
+    global _gpu_found
+    enc = video_encoder_args()
+    try:
+        run(build(enc))
+    except RuntimeError:
+        if enc is CPU_ENCODER:
+            raise
+        _gpu_found = None
+        run(build(CPU_ENCODER))
+
+
 def make_short(src: str, dst: str, framing: str, ass_path: str | None,
                on_progress=lambda pct: None, length: float = 0) -> None:
     if framing.startswith("Center"):
@@ -736,9 +794,14 @@ def make_short(src: str, dst: str, framing: str, ass_path: str | None,
         # run from the subtitle's folder so the filter needs no Windows path escaping
         cwd = os.path.dirname(ass_path)
         vf += f",ass={os.path.basename(ass_path)}"
-    args = [FFMPEG, "-y", "-v", "error", "-stats", "-i", src, "-vf", vf,
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-            "-r", "30", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", dst]
+    _encode_with_fallback(
+        lambda enc: [FFMPEG, "-y", "-v", "error", "-stats", "-i", src, "-vf", vf, *enc,
+                     "-pix_fmt", "yuv420p", "-r", "30", "-c:a", "aac", "-b:a", "160k",
+                     "-movflags", "+faststart", dst],
+        lambda args: _run_render(args, cwd, on_progress, length))
+
+
+def _run_render(args: list[str], cwd: str | None, on_progress, length: float) -> None:
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                             encoding="utf-8", errors="replace", cwd=cwd,
                             creationflags=CREATE_NO_WINDOW)
@@ -895,10 +958,10 @@ def apply_watermark(path: str, watermark: dict, length: float,
                       "MarginV, Effect, Text\n"
                     f"Dialogue: 0,{_ass_time(0)},{_ass_time(length + 5)},WM,,0,0,0,,{text}\n")
         out = os.path.join(tmp, "out.mp4")
-        _ffmpeg_progress([FFMPEG, "-y", "-v", "error", "-stats", "-i", path, "-vf", "ass=wm.ass",
-                          "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-                          "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart",
-                          out], tmp, length, on_progress)
+        _encode_with_fallback(
+            lambda enc: [FFMPEG, "-y", "-v", "error", "-stats", "-i", path, "-vf", "ass=wm.ass",
+                         *enc, "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", out],
+            lambda args: _ffmpeg_progress(args, tmp, length, on_progress))
         os.replace(out, path)
 
 

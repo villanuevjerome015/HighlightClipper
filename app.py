@@ -25,7 +25,7 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
 DEFAULTS = {
     "out_dir": os.path.join(os.path.expanduser("~"), "Videos", "Highlights"),
-    "n_clips": 5, "min_len": 30, "max_len": 60, "skip_intro": 10,
+    "n_clips": 5, "min_len": 15, "max_len": 60, "skip_intro": 10,
     "quality": "1080p", "use_comments": True, "audio_mode": "auto",
     "short": False, "short_framing": "Blurred background", "short_captions": True,
     "short_keep": False, "allow_overflow": True,

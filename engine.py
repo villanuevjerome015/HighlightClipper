@@ -200,6 +200,49 @@ def audio_curve(url: str, duration: int, log=lambda m: None) -> list[float] | No
 OVERFLOW_FACTOR = 3   # safety ceiling when clips may run past max length
 
 
+def _moment_bounds(curve: list[float], peak: int, pv: float, base: float,
+                   min_len: int, cap: int) -> tuple[int, int]:
+    """Where one highlight starts and ends, following the engagement curve.
+
+    The clip covers the whole rise and fall around the peak: it grows outward while
+    the curve is above a low "still interesting" level and stops at the valley before
+    the next moment. Only a moment shorter than min_len is padded, toward the side
+    with more engagement, and only a moment longer than cap is trimmed."""
+    duration = len(curve)
+    lo = base + (pv - base) * 0.3 if pv > base else pv * 0.4
+    hot = base + (pv - base) * 0.6 if pv > base else pv * 0.55
+
+    def edge(i: int, step: int) -> int:
+        while 0 <= i + step < duration:
+            nxt, cur = curve[i + step], curve[i]
+            if nxt < lo:
+                break
+            # out of the hot core and the curve climbs again: that's the next moment
+            if cur < hot and nxt > cur + 0.02:
+                break
+            i += step
+        return i
+
+    a, b = edge(peak, -1), edge(peak, 1) + 1
+    # lead-in for context (replays cluster on the payoff), short tail so it doesn't cut mid-word
+    a -= min(max(3, int((b - a) * 0.25)), 12)
+    b += 3
+    a, b = max(0, a), min(duration, b)
+
+    while b - a < min_len and (a > 0 or b < duration):
+        left = curve[a - 1] if a > 0 else -1.0
+        right = curve[b] if b < duration else -1.0
+        if left >= right:
+            a -= 1
+        else:
+            b += 1
+    if b - a > cap:
+        # keep the peak, give the lead-in about a third of what's left
+        a = max(a, min(peak - (cap // 3), b - cap))
+        b = a + cap
+    return a, b
+
+
 def pick_highlights(curve: list[float], sources: dict[str, list[float]], n: int,
                     min_len: int, max_len: int, skip_intro: int,
                     allow_overflow: bool = True) -> list[Highlight]:
@@ -220,34 +263,7 @@ def pick_highlights(curve: list[float], sources: dict[str, list[float]], n: int,
         pv = work[peak] if duration else 0
         if pv <= 0.05:
             break
-        # grow outward while the curve stays "hot"
-        thresh = base + (pv - base) * 0.6 if pv > base else pv * 0.55
-        a = b = peak
-        # grow both sides together so a capped clip stays centred on the peak
-        grow_l = grow_r = True
-        while (grow_l or grow_r) and (b - a) < cap:
-            grow_l = a > 0 and curve[a - 1] >= thresh
-            if grow_l:
-                a -= 1
-            if (b - a) >= cap:
-                break
-            grow_r = b < duration - 1 and curve[b + 1] >= thresh
-            if grow_r:
-                b += 1
-        # lead-in: replays cluster on the payoff, so start a bit earlier
-        lead = min(max(3, int((b - a) * 0.25)), 20)
-        a -= lead
-        b += 2
-        # enforce length limits
-        if b - a < min_len:
-            extra = min_len - (b - a)
-            a -= int(extra * 0.6)
-            b += extra - int(extra * 0.6)
-        if b - a > cap:
-            over = (b - a) - cap
-            a += over // 2
-            b -= over - over // 2
-        a, b = max(0, a), min(duration, b)
+        a, b = _moment_bounds(curve, peak, pv, base, min_len, cap)
 
         # suppress this region so the next pick is a different moment
         gap = max(10, (b - a) // 2)

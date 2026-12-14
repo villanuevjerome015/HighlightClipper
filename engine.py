@@ -73,6 +73,7 @@ class Analysis:
     caption_words: list | None = None      # cached [(start_s, end_s, word)]
     mode: str = "highlights"               # or "parts" / "manual"
     storyboard: dict | None = None         # thumbnail-sheet info for the visual timeline
+    comment_times: list = field(default_factory=list)   # [(second, comments mentioning it)], by time
 
 
 def fmt_time(t: float) -> str:
@@ -141,6 +142,20 @@ def heatmap_curve(info: dict, duration: int) -> list[float] | None:
 
 
 _TS = re.compile(r"(?<![\d:])(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?![\d:])")
+
+
+def comment_mentions(info: dict, duration: int) -> list[tuple[int, int]]:
+    """Every timestamp viewers wrote in the comments: [(second, how many comments)], by time."""
+    counts: dict[int, int] = {}
+    for c in info.get("comments") or []:
+        seen = set()
+        for m in _TS.finditer(c.get("text") or ""):
+            h, mi, s = m.groups()
+            t = int(h or 0) * 3600 + int(mi) * 60 + int(s)
+            if int(s) < 60 and t < duration and t not in seen:
+                seen.add(t)
+                counts[t] = counts.get(t, 0) + 1
+    return sorted(counts.items())
 
 
 def comment_curve(info: dict, duration: int) -> tuple[list[float] | None, int]:
@@ -356,7 +371,8 @@ def analyze(url: str, n_clips: int = 5, min_len: int = 30, max_len: int = 60,
     return Analysis(url=url, video_id=info.get("id", ""), title=info.get("title", "video"),
                     duration=duration, curve=curve, sources=sources,
                     highlights=highlights, notes=notes, caption_lang=pick_caption_lang(info),
-                    storyboard=pick_storyboard(info))
+                    storyboard=pick_storyboard(info),
+                    comment_times=comment_mentions(info, duration) if use_comments else [])
 
 
 # --------------------------------------------------------------------------- split into parts

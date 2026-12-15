@@ -791,8 +791,7 @@ def _encode_with_fallback(build, run):
         run(build(CPU_ENCODER))
 
 
-def make_short(src: str, dst: str, framing: str, ass_path: str | None,
-               on_progress=lambda pct: None, length: float = 0) -> None:
+def _framing_vf(framing: str) -> str:
     if framing.startswith("Center"):
         vf = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1"
     elif framing.startswith("Black"):
@@ -802,6 +801,12 @@ def make_short(src: str, dst: str, framing: str, ass_path: str | None,
         vf = ("split[a][b];[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
               "boxblur=30:3,eq=brightness=-0.08[bg];[b]scale=1080:1920:force_original_aspect_ratio"
               "=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1")
+    return vf
+
+
+def make_short(src: str, dst: str, framing: str, ass_path: str | None,
+               on_progress=lambda pct: None, length: float = 0) -> None:
+    vf = _framing_vf(framing)
     cwd = None
     if ass_path:
         # run from the subtitle's folder so the filter needs no Windows path escaping
@@ -812,6 +817,53 @@ def make_short(src: str, dst: str, framing: str, ass_path: str | None,
                      "-pix_fmt", "yuv420p", "-r", "30", "-c:a", "aac", "-b:a", "160k",
                      "-movflags", "+faststart", dst],
         lambda args: _run_render(args, cwd, on_progress, length))
+
+
+# --------------------------------------------------------------------------- covers
+def cover_paths(video: str) -> tuple[str, str]:
+    """(cover image, clean frame it is made from) for a rendered vertical video."""
+    base = video[:-4]
+    return base + " (cover).jpg", base + " (cover frame).jpg"
+
+
+def save_cover_frame(src: str, frame_jpg: str, framing: str, at: float) -> bool:
+    """One clean 1080x1920 frame (same framing as the short, no text) to build covers on."""
+    r = _run([FFMPEG, "-y", "-v", "error", "-ss", f"{max(0.0, at):.2f}", "-i", src,
+              "-frames:v", "1", "-vf", _framing_vf(framing), "-q:v", "2", frame_jpg], timeout=120)
+    return r.returncode == 0 and os.path.isfile(frame_jpg)
+
+
+def make_cover(frame_jpg: str, out_jpg: str, text: str, label: str | None = None,
+               caps: bool = True) -> str:
+    """Cover image: the frame with a big title and an optional tag ("Part 2 of 3").
+    Text stays inside the middle 1080x1440, which is what TikTok shows on the profile grid."""
+    if not os.path.isfile(frame_jpg):
+        raise RuntimeError("The cover frame is missing. Re-render the video to make one.")
+    title = _title_clean(text or "", caps)
+    header = (
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 0\n\n"
+        "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, "
+        "Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: CT,Arial Black,112,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,"
+        "0,0,1,8,4,2,60,60,0,1\n"
+        "Style: CL,Arial Black,80,&H00111111,&H00111111,&H0000D7FF,&H0000D7FF,-1,0,0,0,100,100,"
+        "0,0,3,20,0,8,80,80,0,1\n"
+        "\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+    lines = []
+    if title:
+        lines.append(f"Dialogue: 1,0:00:00.00,0:00:05.00,CT,,0,0,0,,{{\\an2\\pos(540,640)}}{title}")
+    if label:
+        tag = label.upper().replace("{", "").replace("}", "")
+        lines.append(f"Dialogue: 1,0:00:00.00,0:00:05.00,CL,,0,0,0,,{{\\an8\\pos(540,1330)}}{tag}")
+    with tempfile.TemporaryDirectory(prefix="hlcover_") as tmp:
+        with open(os.path.join(tmp, "cover.ass"), "w", encoding="utf-8") as f:
+            f.write(header + "\n".join(lines) + "\n")
+        r = _run([FFMPEG, "-y", "-v", "error", "-i", os.path.abspath(frame_jpg), "-frames:v", "1",
+                  "-vf", "ass=cover.ass", "-q:v", "2", os.path.abspath(out_jpg)], timeout=120, cwd=tmp)
+    if r.returncode != 0 or not os.path.isfile(out_jpg):
+        raise RuntimeError("Could not make the cover image:\n" + (r.stderr or "")[-300:])
+    return out_jpg
 
 
 def _run_render(args: list[str], cwd: str | None, on_progress, length: float) -> None:
@@ -999,7 +1051,7 @@ def export_short(a: Analysis, h: Highlight, index: int, out_dir: str, quality: s
                  on_progress=lambda pct, line: None, log=lambda m: None,
                  show_label: bool = False, watermark: dict | None = None,
                  title: str | None = None, title_caps: bool = True,
-                 cta: str | None = None) -> list[str]:
+                 cta: str | None = None, cover_frame: bool = False) -> list[str]:
     """Download the clip, then render a 1080x1920 version (optionally captioned/labelled).
     cta: call to action shown over the last 3 seconds, e.g. "Follow for the next part!".
     title: headline above the video; the clip's own h.title wins over this default."""
@@ -1031,6 +1083,9 @@ def export_short(a: Analysis, h: Highlight, index: int, out_dir: str, quality: s
                 ass = None
         log(f"Rendering vertical video for {h.label or f'clip {index}'}…")
         make_short(src, dst, framing, ass, lambda p: on_progress(50 + p * 0.5, ""), h.length)
+    if cover_frame:              # a clean frame ~40% in, for make_cover (the source is deleted next)
+        if not save_cover_frame(src, cover_paths(dst)[1], framing, max(1.0, h.length * 0.4)):
+            log("Couldn't grab a frame for the cover.")
     on_progress(100.0, "done")
     if keep_horizontal:
         if watermark:

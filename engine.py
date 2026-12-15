@@ -641,12 +641,14 @@ def _title_clean(text: str, caps: bool) -> str:
 
 def build_ass(words: list, start: float, end: float, path: str, words_per_line: int = 3,
               label: str | None = None, watermark: dict | None = None,
-              title: dict | None = None) -> int:
+              title: dict | None = None, cta: str | None = None, cta_secs: float = 3.0) -> int:
     """Write Shorts-style captions (big, bold, centered, current word highlighted).
     label: optional tag shown at the top for the whole clip, e.g. "Part 2 of 5".
     watermark: optional {"text", "pos", "size"} shown for the whole clip.
     title: optional {"text", "caps", "bottom_y"} headline drawn above the video, its last
-           line ending at bottom_y (pixels in the 1080x1920 frame)."""
+           line ending at bottom_y (pixels in the 1080x1920 frame).
+    cta: optional call to action, e.g. "Follow for the next part!", that pops in over the middle
+         of the video for the last cta_secs seconds."""
     clip = [(max(0.0, s - start), min(end, e) - start, w.replace("{", "").replace("}", ""))
             for s, e, w in words
             if e > start and s < end
@@ -662,6 +664,9 @@ def build_ass(words: list, start: float, end: float, path: str, words_per_line: 
         "0,0,3,18,0,8,80,80,190,1\n"
         "Style: Title,Arial Black,88,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,"
         "0,0,1,3,0,2,60,60,0,1\n"
+        # yellow box, black text: an end card that reads on any video
+        "Style: CTA,Arial Black,84,&H00111111,&H00111111,&H0000D7FF,&H0000D7FF,-1,0,0,0,100,100,"
+        "0,0,3,26,0,5,90,90,0,1\n"
         + (watermark_style(watermark["pos"], watermark["size"], 1080, 1920) if watermark else "")
         + "\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
     lines = []
@@ -677,6 +682,14 @@ def build_ass(words: list, start: float, end: float, path: str, words_per_line: 
     if label:
         lines.append(f"Dialogue: 1,{_ass_time(0)},{_ass_time(end - start + 1)},Tag,,0,0,0,,"
                      + label.upper().replace("{", "").replace("}", ""))
+    ctxt = _title_clean(cta or "", True)
+    if ctxt:
+        dur = end - start
+        cs = max(0.0, dur - min(cta_secs, dur * 0.5))
+        # pops in (fade + a little bounce) and stays to the very end
+        lines.append(f"Dialogue: 3,{_ass_time(cs)},{_ass_time(dur + 1)},CTA,,0,0,0,,"
+                     f"{{\\an5\\pos(540,960)\\fad(150,0)\\fscx70\\fscy70"
+                     f"\\t(0,180,\\fscx108\\fscy108)\\t(180,300,\\fscx100\\fscy100)}}{ctxt}")
     for i in range(0, len(clip), words_per_line):
         group = clip[i:i + words_per_line]
         g_end = clip[i + words_per_line][0] if i + words_per_line < len(clip) else group[-1][1]
@@ -985,8 +998,10 @@ def export_short(a: Analysis, h: Highlight, index: int, out_dir: str, quality: s
                  framing: str, captions: bool, keep_horizontal: bool,
                  on_progress=lambda pct, line: None, log=lambda m: None,
                  show_label: bool = False, watermark: dict | None = None,
-                 title: str | None = None, title_caps: bool = True) -> list[str]:
+                 title: str | None = None, title_caps: bool = True,
+                 cta: str | None = None) -> list[str]:
     """Download the clip, then render a 1080x1920 version (optionally captioned/labelled).
+    cta: call to action shown over the last 3 seconds, e.g. "Follow for the next part!".
     title: headline above the video; the clip's own h.title wins over this default."""
     if watermark and not _wm_clean(watermark.get("text", "")):
         watermark = None
@@ -1009,10 +1024,10 @@ def export_short(a: Analysis, h: Highlight, index: int, out_dir: str, quality: s
         if headline:
             tdict = {"text": headline, "caps": title_caps,
                      "bottom_y": title_bottom_y(framing, video_size(src))}
-        if words or label or watermark or tdict:
+        if words or label or watermark or tdict or (cta or "").strip():
             ass = os.path.join(tmp, "caps.ass")
             if build_ass(words, h.start, h.end, ass, label=label, watermark=watermark,
-                         title=tdict) == 0:
+                         title=tdict, cta=cta) == 0:
                 ass = None
         log(f"Rendering vertical video for {h.label or f'clip {index}'}…")
         make_short(src, dst, framing, ass, lambda p: on_progress(50 + p * 0.5, ""), h.length)
